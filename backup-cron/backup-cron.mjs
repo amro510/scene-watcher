@@ -55,6 +55,15 @@ export async function checkGitHub(token, now = Date.now(), request = fetch, exac
 
 export default {
   async scheduled(event, env) {
+    if (event.cron === '* * * * *' || event.cron === '*/1 * * * *') {
+      const interval = Number(env.CINEMA_CHECK_INTERVAL);
+      if (!Number.isInteger(interval) || interval < 1 || interval > 1440) {
+        throw new Error('The CINEMA_CHECK_INTERVAL binding is missing or invalid.');
+      }
+      if (Math.floor(event.scheduledTime / 60000) % interval !== 0) return;
+      console.log(await checkGitHub(env.GITHUB_DISPATCH_TOKEN, Date.now(), fetch, true));
+      return;
+    }
     const exact = exactCairoTrigger(event.cron, event.scheduledTime);
     if (exact === false) return;
     console.log(await checkGitHub(env.GITHUB_DISPATCH_TOKEN, Date.now(), fetch, exact === true));
