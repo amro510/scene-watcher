@@ -2,7 +2,7 @@ name: Cinema Watcher
 
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '2-57/5 * * * *'
   workflow_dispatch:
     inputs:
       preview:
@@ -32,10 +32,19 @@ jobs:
           path: watch-state/watch-sent.json
           key: cinema-alerts-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: cinema-alerts-v1-
-      - name: Record starting alert state
+      - uses: actions/cache/restore@v5
+        if: github.event_name == 'schedule'
+        with:
+          path: watch-state/watch-schedule.txt
+          key: cinema-schedule-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: cinema-schedule-v1-
+      - name: Record starting watch state
         run: |
           if test -f watch-state/watch-sent.json; then
             sha256sum watch-state/watch-sent.json > "$RUNNER_TEMP/cinema-state-before"
+          fi
+          if test -f watch-state/watch-schedule.txt; then
+            sha256sum watch-state/watch-schedule.txt > "$RUNNER_TEMP/cinema-schedule-before"
           fi
       - name: Check for bookable showtimes
         shell: pwsh
@@ -47,8 +56,8 @@ jobs:
             Write-Output 'Waiting for the CINEMA_WATCH_CONFIG Actions secret.'
             exit 0
           }
-          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true')
-      - name: Detect newly sent alerts
+          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true') -Scheduled:($env:GITHUB_EVENT_NAME -eq 'schedule')
+      - name: Detect changes to watch state
         id: state
         if: always()
         run: |
@@ -56,8 +65,17 @@ jobs:
              ! sha256sum --check --status "$RUNNER_TEMP/cinema-state-before" 2>/dev/null; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+          if test -f watch-state/watch-schedule.txt &&
+             ! sha256sum --check --status "$RUNNER_TEMP/cinema-schedule-before" 2>/dev/null; then
+            echo "schedule_changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache/save@v5
         if: always() && steps.state.outputs.changed == 'true'
         with:
           path: watch-state/watch-sent.json
           key: cinema-alerts-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/cache/save@v5
+        if: always() && steps.state.outputs.schedule_changed == 'true'
+        with:
+          path: watch-state/watch-schedule.txt
+          key: cinema-schedule-v1-${{ github.run_id }}-${{ github.run_attempt }}
