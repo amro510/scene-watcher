@@ -1,4 +1,4 @@
-param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud, [switch]$Scheduled, [switch]$TestNotification)
+param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud, [switch]$Scheduled, [switch]$TestNotification, [switch]$ManualReport)
 
 $ErrorActionPreference = 'Stop'
 $script:branches = [ordered]@{
@@ -186,16 +186,51 @@ function Send-TestNotification($Topic) {
     'ntfy accepted the test notification. Check your subscribed device for Cinema Watcher test.'
 }
 
-function Invoke-Watch {
-    $lockName = if ($env:OS -eq 'Windows_NT') { 'Local\CinemaWatcher-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } else { 'CinemaWatcher' }
-    $lock = [Threading.Mutex]::new($false, $lockName)
+function Read-CloudWatchConfig($Content) {
+    if (!$Content) { throw 'Set the CINEMA_WATCH_CONFIG Actions secret to enable cloud checks.' }
     try {
-        try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
-        if (!$locked) { return 'A check is already running.' }
+        $json = $Content.Trim().TrimStart([char]0xFEFF)
+        if ($json.StartsWith('v1:', [StringComparison]::Ordinal)) {
+            $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($json.Substring(3)))
+        }
+        $config = ConvertFrom-Json -InputObject $json
+        if ($config -isnot [pscustomobject]) { throw 'Expected a single settings object.' }
+        $config
+    } catch {
+        throw 'CINEMA_WATCH_CONFIG is invalid. Save the watch again from Cinema Watcher.'
+    }
+}
+
+function Send-ManualReport($Watch, $Showtimes) {
+    if (!$Showtimes.Count) {
+        return "No bookable showtimes matched $($Watch.Film) at $($Watch.Branch). No alert sent."
+    }
+    $message = "$($Watch.Film) | $($Watch.Branch)"
+    $headers = @{Title='Matching showtimes found'; Priority='high'; Tags='clapper,ticket'; Click=$Showtimes[0].Url}
+    $lines = @($Showtimes | Select-Object -First 5 | ForEach-Object {
+        '{0:yyyy-MM-dd HH:mm} Cairo | {1}' -f $_.Starts, $_.Experience
+    })
+    $message += "`n$($Showtimes.Count) bookable showtime(s) match your filters.`n"
+    if ($Showtimes.Count -gt $lines.Count) { $message += "First $($lines.Count) showtimes:`n" }
+    $message += $lines -join "`n"
+    $message += "`nTap to book the first showtime."
+    Send-Ntfy $Watch.Topic $message $headers
+    "$($Showtimes.Count) matching showtime(s). Alert sent to ntfy."
+}
+
+function Invoke-Watch {
+    $reportNow = $ManualReport -and !$Preview -and !$Scheduled
+    $lock = $null
+    $locked = $false
+    try {
+        if (!$reportNow) {
+            $lockName = if ($env:OS -eq 'Windows_NT') { 'Local\CinemaWatcher-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } else { 'CinemaWatcher' }
+            $lock = [Threading.Mutex]::new($false, $lockName)
+            try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+            if (!$locked) { return 'A check is already running.' }
+        }
         if ($Cloud) {
-            if (!$env:CINEMA_WATCH_CONFIG) { throw 'Set the CINEMA_WATCH_CONFIG Actions secret to enable cloud checks.' }
-            try { $watch = ConvertFrom-Json $env:CINEMA_WATCH_CONFIG }
-            catch { throw 'CINEMA_WATCH_CONFIG must be valid JSON.' }
+            $watch = Read-CloudWatchConfig $env:CINEMA_WATCH_CONFIG
         } else {
             $config = if ($ConfigPath) { $ConfigPath } else { $script:settingsPath }
             $watch = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -217,6 +252,7 @@ function Invoke-Watch {
             }
         }
         $found = @(Find-Matches $watch @(Get-Listings $watch))
+        if ($reportNow) { return Send-ManualReport $watch $found }
         if (!$found.Count) {
             if ($slotKey -and !$Preview) { Save-Text $script:schedulePath $slotKey }
             return 'No matching bookable showtimes found.'
@@ -255,7 +291,7 @@ function Invoke-Watch {
         "$($found.Count) matching showtime(s). Sent $count new ntfy alert(s)."
     } finally {
         if ($locked) { $lock.ReleaseMutex() }
-        $lock.Dispose()
+        if ($lock) { $lock.Dispose() }
     }
 }
 
