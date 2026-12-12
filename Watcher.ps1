@@ -1,4 +1,4 @@
-param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud)
+param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud, [switch]$Scheduled)
 
 $ErrorActionPreference = 'Stop'
 $script:branches = [ordered]@{
@@ -12,6 +12,7 @@ $script:dataPath = if ($env:CINEMA_WATCHER_DATA) { $env:CINEMA_WATCHER_DATA } el
 $script:settingsPath = Join-Path $script:dataPath 'watch-settings.json'
 $script:statusPath = Join-Path $script:dataPath 'watch-status.txt'
 $script:sentPath = Join-Path $script:dataPath 'watch-sent.json'
+$script:schedulePath = Join-Path $script:dataPath 'watch-schedule.txt'
 $script:invariant = [Globalization.CultureInfo]::InvariantCulture
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -30,6 +31,23 @@ function Save-Text($Path, $Text) {
 function Get-CairoNow {
     $zone = if ($env:OS -eq 'Windows_NT') { 'Egypt Standard Time' } else { 'Africa/Cairo' }
     [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::Now, $zone).DateTime
+}
+
+function Get-CloudScheduleSlot($Watch, [datetime]$CairoNow, [DateTimeOffset]$UtcNow) {
+    if ($Watch.CloudDailyTime) {
+        $target = [datetime]::ParseExact($Watch.CloudDailyTime, 'HH:mm', $script:invariant).TimeOfDay
+        $due = $CairoNow.Date + $target
+        if ($CairoNow -lt $due) {
+            $due = $due.AddDays(-1)
+            if (($CairoNow - $due).TotalMinutes -ge 20) { return }
+        }
+        return 'daily-' + $due.ToString('yyyy-MM-dd', $script:invariant)
+    }
+    $interval = if ($null -eq $Watch.CloudIntervalMinutes) { 15 } else { [int]$Watch.CloudIntervalMinutes }
+    if ($interval -lt 5 -or $interval -gt 1440 -or $interval % 5 -ne 0) {
+        throw 'Cloud check interval must be between 5 and 1440 minutes, in multiples of 5.'
+    }
+    'interval-' + [Math]::Floor($UtcNow.ToUnixTimeSeconds() / (60 * $interval)).ToString($script:invariant)
 }
 
 function Get-Html($Url, [switch]$Raw) {
@@ -172,8 +190,24 @@ function Invoke-Watch {
         if (!$script:branches[$watch.Branch] -or !$watch.Film -or $watch.Topic -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { throw 'Watch settings require a supported Branch, Film, and valid ntfy Topic.' }
         if ($watch.Date) { $null = [datetime]::ParseExact($watch.Date, 'yyyy-MM-dd', $script:invariant) }
         if ($watch.Time) { $null = [datetime]::ParseExact($watch.Time, 'HH:mm', $script:invariant) }
+        $slotKey = $null
+        if ($Cloud -and $Scheduled) {
+            $utcNow = [DateTimeOffset]::UtcNow
+            $cairoNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId($utcNow, 'Africa/Cairo').DateTime
+            $slot = Get-CloudScheduleSlot $watch $cairoNow $utcNow
+            if (!$slot) { return 'The daily Cairo check time has not arrived.' }
+            $slotKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                [Text.Encoding]::UTF8.GetBytes("$slot|${env:CINEMA_WATCH_CONFIG}")))
+            if ((Test-Path -LiteralPath $script:schedulePath) -and
+                ((Get-Content -LiteralPath $script:schedulePath -Raw -Encoding UTF8).Trim() -eq $slotKey)) {
+                return 'This cloud check interval has already been processed.'
+            }
+        }
         $found = @(Find-Matches $watch @(Get-Listings $watch))
-        if (!$found.Count) { return 'No matching bookable showtimes found.' }
+        if (!$found.Count) {
+            if ($slotKey -and !$Preview) { Save-Text $script:schedulePath $slotKey }
+            return 'No matching bookable showtimes found.'
+        }
         if ($Preview -and $Cloud) { return "$($found.Count) matching showtime(s). Preview did not send alerts." }
         if ($Preview) {
             return (($found | ForEach-Object { '{0:yyyy-MM-dd HH:mm} | {1} | {2}' -f $_.Starts, $_.Experience, $_.Url }) -join "`r`n")
@@ -206,6 +240,7 @@ function Invoke-Watch {
             Save-Text $script:sentPath (ConvertTo-Json -InputObject $sent -Compress)
             $count++
         }
+        if ($slotKey) { Save-Text $script:schedulePath $slotKey }
         "$($found.Count) matching showtime(s). Sent $count new ntfy alert(s)."
     } finally {
         if ($locked) { $lock.ReleaseMutex() }
