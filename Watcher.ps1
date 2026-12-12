@@ -161,12 +161,13 @@ function Get-Listings($Watch) {
 }
 
 function Find-Matches($Watch, $Listings, $Now = (Get-CairoNow)) {
-    $normalize = { param($Title) ((($Title -replace '^\(Arabic\)\s+', '') -replace '[^\p{L}\p{N}]+', ' ').Trim()) }
-    $film = & $normalize $Watch.Film
+    $normalize = { param($Name) (($Name -replace '[^\p{L}\p{N}]+', ' ').Trim()) }
+    $titleKey = { param($Title) ((($Title -replace '^\(Arabic\)\s+', '') -replace '\s+', ' ').Trim().Normalize()) }
+    $film = & $titleKey $Watch.Film
     $experience = & $normalize $Watch.Experience
     if ($Watch.Branch -eq 'Scene - District 5' -and $experience -eq 'IMAX') { $experience = 'IMAX with Laser' }
     $Listings | Where-Object {
-        $_.Starts -gt $Now -and (& $normalize $_.Film) -eq $film -and
+        $_.Starts -gt $Now -and [string]::Equals((& $titleKey $_.Film), $film, [StringComparison]::OrdinalIgnoreCase) -and
         (!$experience -or $experience -eq 'Any' -or (& $normalize $_.Experience) -eq $experience) -and
         (!$Watch.Date -or $_.Starts.ToString('yyyy-MM-dd') -eq $Watch.Date) -and
         (!$Watch.Time -or $_.Starts.ToString('HH:mm') -eq $Watch.Time)
