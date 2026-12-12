@@ -26,7 +26,7 @@ export async function checkGitHub(token, now = Date.now(), request = fetch, exac
     'X-GitHub-Api-Version': '2026-03-10',
   };
   async function call(url, options = {}) {
-    const response = await request(url, { headers, redirect: 'error', ...options });
+    const response = await request(url, { headers, redirect: 'manual', ...options });
     if (!response.ok) throw new Error(`GitHub Actions returned HTTP ${response.status}.`);
     return response;
   }
