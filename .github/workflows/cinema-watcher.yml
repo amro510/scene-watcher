@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
+    inputs:
+      preview:
+        description: Check for matches without sending alerts
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -36,7 +41,13 @@ jobs:
         shell: pwsh
         env:
           CINEMA_WATCH_CONFIG: ${{ secrets.CINEMA_WATCH_CONFIG }}
-        run: ./Watcher.ps1 -Check -Cloud
+          CINEMA_WATCH_PREVIEW: ${{ inputs.preview }}
+        run: |
+          if (!$env:CINEMA_WATCH_CONFIG) {
+            Write-Output 'Waiting for the CINEMA_WATCH_CONFIG Actions secret.'
+            exit 0
+          }
+          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true')
       - name: Detect newly sent alerts
         id: state
         if: always()
