@@ -44,8 +44,8 @@ function Get-CloudScheduleSlot($Watch, [datetime]$CairoNow, [DateTimeOffset]$Utc
         return 'daily-' + $due.ToString('yyyy-MM-dd', $script:invariant)
     }
     $interval = if ($null -eq $Watch.CloudIntervalMinutes) { 15 } else { [int]$Watch.CloudIntervalMinutes }
-    if ($interval -lt 5 -or $interval -gt 1440 -or $interval % 5 -ne 0) {
-        throw 'Cloud check interval must be between 5 and 1440 minutes, in multiples of 5.'
+    if ($interval -lt 1 -or $interval -gt 1440) {
+        throw 'Cloud check interval must be between 1 and 1440 whole minutes.'
     }
     'interval-' + [Math]::Floor($UtcNow.ToUnixTimeSeconds() / (60 * $interval)).ToString($script:invariant)
 }
