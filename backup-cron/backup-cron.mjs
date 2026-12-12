@@ -27,7 +27,17 @@ export async function checkGitHub(token, now = Date.now(), request = fetch, exac
   };
   async function call(url, options = {}) {
     const response = await request(url, { headers, redirect: 'manual', ...options });
-    if (!response.ok) throw new Error(`GitHub Actions returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      const stage = url.endsWith('/dispatches') ? 'dispatch' : 'read workflow';
+      const body = await response.text();
+      const reason = /Resource not accessible by personal access token/i.test(body)
+        ? 'token lacks repository access or Actions permission'
+        : /Bad credentials/i.test(body) ? 'invalid credentials'
+        : /rate limit/i.test(body) ? 'rate limit'
+        : /blocked|egress|policy/i.test(body) ? 'request blocked by policy'
+        : /Forbidden/i.test(body) ? 'forbidden' : 'no recognized detail';
+      throw new Error(`GitHub ${stage} returned HTTP ${response.status} (${reason}).`);
+    }
     return response;
   }
 
