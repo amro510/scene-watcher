@@ -1,7 +1,22 @@
 const workflow = 'https://api.github.com/repos/amro510/scene-watcher/actions/workflows/cinema-watcher.yml';
 const graceMs = 6 * 60 * 1000;
 
-export async function checkGitHub(token, now = Date.now(), request = fetch) {
+export function exactCairoTrigger(cron, scheduledTime) {
+  const exact = /^(\d{1,2}) (\d{1,2}),(\d{1,2}) \* \* \*$/.exec(cron);
+  if (!exact) return null;
+  const [, minute, firstHour, secondHour] = exact.map(Number);
+  const utcHours = [firstHour, secondHour];
+  const hour = Array.from({ length: 24 }, (_, h) => h).find((h) =>
+    utcHours.includes((h + 22) % 24) && utcHours.includes((h + 21) % 24)
+  );
+  if (hour === undefined) return null;
+  const cairo = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+  }).format(new Date(scheduledTime));
+  return cairo === [hour, minute].map((part) => String(part).padStart(2, '0')).join(':');
+}
+
+export async function checkGitHub(token, now = Date.now(), request = fetch, exact = false) {
   if (!token) throw new Error('The GITHUB_DISPATCH_TOKEN secret is missing.');
 
   const headers = {
@@ -19,14 +34,16 @@ export async function checkGitHub(token, now = Date.now(), request = fetch) {
   const { state } = await (await call(workflow)).json();
   if (state !== 'active') return 'Cloud watch is stopped.';
 
-  const { workflow_runs: runs } = await (
-    await call(`${workflow}/runs?branch=main&per_page=5`)
-  ).json();
-  const recent = runs.some((run) =>
-    Date.parse(run.updated_at) >= now - graceMs &&
-    (run.status !== 'completed' || run.conclusion === 'success')
-  );
-  if (recent) return 'A recent GitHub run already covers this check.';
+  if (!exact) {
+    const { workflow_runs: runs } = await (
+      await call(`${workflow}/runs?branch=main&per_page=5`)
+    ).json();
+    const recent = runs.some((run) =>
+      Date.parse(run.updated_at) >= now - graceMs &&
+      (run.status !== 'completed' || run.conclusion === 'success')
+    );
+    if (recent) return 'A recent GitHub run already covers this check.';
+  }
 
   await call(`${workflow}/dispatches`, {
     method: 'POST',
@@ -37,7 +54,9 @@ export async function checkGitHub(token, now = Date.now(), request = fetch) {
 }
 
 export default {
-  async scheduled(_event, env) {
-    console.log(await checkGitHub(env.GITHUB_DISPATCH_TOKEN));
+  async scheduled(event, env) {
+    const exact = exactCairoTrigger(event.cron, event.scheduledTime);
+    if (exact === false) return;
+    console.log(await checkGitHub(env.GITHUB_DISPATCH_TOKEN, Date.now(), fetch, exact === true));
   },
 };
