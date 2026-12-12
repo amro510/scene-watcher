@@ -9,6 +9,10 @@ on:
         description: Check for matches without sending alerts
         type: boolean
         default: true
+      respect_schedule:
+        description: Only check if the saved schedule is due
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +37,7 @@ jobs:
           key: cinema-alerts-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: cinema-alerts-v1-
       - uses: actions/cache/restore@v5
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.respect_schedule == true
         with:
           path: watch-state/watch-schedule.txt
           key: cinema-schedule-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -51,12 +55,13 @@ jobs:
         env:
           CINEMA_WATCH_CONFIG: ${{ secrets.CINEMA_WATCH_CONFIG }}
           CINEMA_WATCH_PREVIEW: ${{ inputs.preview }}
+          CINEMA_WATCH_SCHEDULED: ${{ github.event_name == 'schedule' || inputs.respect_schedule == true }}
         run: |
           if (!$env:CINEMA_WATCH_CONFIG) {
             Write-Output 'Waiting for the CINEMA_WATCH_CONFIG Actions secret.'
             exit 0
           }
-          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true') -Scheduled:($env:GITHUB_EVENT_NAME -eq 'schedule')
+          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true') -Scheduled:($env:CINEMA_WATCH_SCHEDULED -eq 'true')
       - name: Detect changes to watch state
         id: state
         if: always()
