@@ -1,4 +1,4 @@
-param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud, [switch]$Scheduled)
+param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud, [switch]$Scheduled, [switch]$TestNotification)
 
 $ErrorActionPreference = 'Stop'
 $script:branches = [ordered]@{
@@ -173,6 +173,18 @@ function Find-Matches($Watch, $Listings, $Now = (Get-CairoNow)) {
     } | Sort-Object Starts, Url -Unique
 }
 
+function Send-Ntfy($Topic, $Message, $Headers) {
+    if ($Topic -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { throw 'Enter a valid ntfy topic.' }
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 12 -MaximumRedirection 0 -Method Post -Uri ('https://ntfy.sh/' + $Topic) `
+        -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($Message)) -Headers $Headers | Out-Null
+}
+
+function Send-TestNotification($Topic) {
+    Send-Ntfy $Topic 'This is a delivery test from Cinema Watcher. No ticket availability is being announced.' `
+        @{Title='Cinema Watcher test'; Priority='default'; Tags='test_tube'}
+    'ntfy accepted the test notification. Check your subscribed device for Cinema Watcher test.'
+}
+
 function Invoke-Watch {
     $lockName = if ($env:OS -eq 'Windows_NT') { 'Local\CinemaWatcher-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } else { 'CinemaWatcher' }
     $lock = [Threading.Mutex]::new($false, $lockName)
@@ -229,9 +241,7 @@ function Invoke-Watch {
             }
             $message = "{0} | {1} | {2} | {3:yyyy-MM-dd HH:mm} Cairo. Tap to book." -f $show.Film, $watch.Branch, $show.Experience, $show.Starts
             try {
-                Invoke-WebRequest -UseBasicParsing -TimeoutSec 12 -MaximumRedirection 0 -Method Post -Uri ('https://ntfy.sh/' + $watch.Topic) `
-                    -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($message)) `
-                    -Headers @{Title='TICKETS ARE LIVE!'; Priority='high'; Tags='clapper,ticket'; Click=$show.Url} | Out-Null
+                Send-Ntfy $watch.Topic $message @{Title='TICKETS ARE LIVE!'; Priority='high'; Tags='clapper,ticket'; Click=$show.Url}
             } catch {
                 if ($Cloud) { throw 'ntfy did not accept the notification. The showtime can retry on the next check.' }
                 throw
@@ -248,7 +258,7 @@ function Invoke-Watch {
     }
 }
 
-if ($Check -or $Catalog) {
+if ($Check -or $Catalog -or $TestNotification) {
     $destination = if ($ResultPath) { $ResultPath } else { $script:statusPath }
     try {
         if ($Catalog) {
@@ -256,7 +266,10 @@ if ($Check -or $Catalog) {
             if (!$films.Count) { throw 'No films were found. You can type a film title.' }
             Save-Text $destination (ConvertTo-Json -InputObject $films -Compress)
         } else {
-            $result = Invoke-Watch
+            $result = if ($TestNotification) {
+                $testSettings = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                Send-TestNotification $testSettings.Topic
+            } else { Invoke-Watch }
             Save-Text $destination ("{0:yyyy-MM-dd HH:mm:ss} Cairo  {1}" -f (Get-CairoNow), $result)
             Write-Output $result
         }
