@@ -1,0 +1,235 @@
+param([switch]$Check, [string]$Catalog, [switch]$Preview, [string]$ResultPath, [string]$ConfigPath, [switch]$Cloud)
+
+$ErrorActionPreference = 'Stop'
+$script:branches = [ordered]@{
+    'Scene - District 5' = 'https://district5.scenecinemas.com/branches/scene-district-5.html'
+    'Scene - Cairo Festival City' = 'https://cfc.scenecinemas.com/branches/scene-cairo-festival-city.html'
+    'VOX - Mall of Egypt' = 'https://egy.voxcinemas.com/showtimes'
+    'VOX - City Centre Almaza' = 'https://egy.voxcinemas.com/showtimes'
+    'VOX - City Centre Alexandria' = 'https://egy.voxcinemas.com/showtimes'
+}
+$script:dataPath = if ($env:CINEMA_WATCHER_DATA) { $env:CINEMA_WATCHER_DATA } else { Join-Path $env:LOCALAPPDATA 'Cinema Watcher' }
+$script:settingsPath = Join-Path $script:dataPath 'watch-settings.json'
+$script:statusPath = Join-Path $script:dataPath 'watch-status.txt'
+$script:sentPath = Join-Path $script:dataPath 'watch-sent.json'
+$script:invariant = [Globalization.CultureInfo]::InvariantCulture
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Save-Text($Path, $Text) {
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+    $temp = "$Path.$PID.tmp"
+    [IO.File]::WriteAllText($temp, $Text, [Text.Encoding]::UTF8)
+    if ([IO.File]::Exists($Path)) {
+        $backup = "$temp.bak"
+        [IO.File]::Replace($temp, $Path, $backup)
+        [IO.File]::Delete($backup)
+    }
+    else { [IO.File]::Move($temp, $Path) }
+}
+
+function Get-CairoNow {
+    $zone = if ($env:OS -eq 'Windows_NT') { 'Egypt Standard Time' } else { 'Africa/Cairo' }
+    [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::Now, $zone).DateTime
+}
+
+function Get-Html($Url, [switch]$Raw) {
+    $temp = [IO.Path]::GetTempFileName()
+    try {
+        $curl = if ($env:OS -eq 'Windows_NT') { Join-Path $env:SystemRoot 'System32\curl.exe' } else { 'curl' }
+        & $curl --silent --show-error --fail --location --proto '=https' --max-time 18 --output $temp $Url
+        if ($LASTEXITCODE -ne 0) { throw "Cinema request failed (curl exit $LASTEXITCODE): $Url" }
+        $page = [IO.File]::ReadAllText($temp, [Text.Encoding]::UTF8)
+        if ($Raw) { $page } else { [Net.WebUtility]::HtmlDecode($page) }
+    } finally { [IO.File]::Delete($temp) }
+}
+
+function Get-Text($Html) {
+    (($Html -replace '<[^>]*>', '') -replace '\s+', ' ').Trim()
+}
+
+function Get-SceneProgram($Branch) {
+    $slug = if ($Branch -eq 'Scene - District 5') { 'd5' } else { 'cfc' }
+    $page = Get-Html "https://scenecinemas.com/english/$slug" -Raw
+    $embedded = [regex]::Match($page, '(?m)^window\.SCENE_BRANCH_PROGRAM\s*=\s*(\{[^\r\n]+\});')
+    if (!$embedded.Success) { throw 'Scene showtime data could not be read.' }
+    $program = ConvertFrom-Json $embedded.Groups[1].Value
+    if ($program.branch -ne $slug -or !$program.week) { throw 'Scene returned an unexpected cinema program.' }
+    $program
+}
+
+function Read-Scene($Program, [uri]$Base) {
+    if (!$Program.online_orders) { throw 'Scene has paused online bookings for this location.' }
+    foreach ($film in $Program.films) {
+        foreach ($day in $film.days.PSObject.Properties) {
+            $date = [datetime]::ParseExact($day.Name, 'yyyy-MM-dd', $script:invariant)
+            foreach ($group in $day.Value) {
+                foreach ($label in $group.times) {
+                    $eventId = $group.event_ids.PSObject.Properties[$label].Value
+                    $seats = $group.seats.PSObject.Properties[$label].Value
+                    if ($eventId -notmatch '\A[a-f0-9]+\z' -or $seats.sold -or $seats.left -eq 0) { continue }
+                    $time = [datetime]::ParseExact(($label -replace '\s',''), 'h:mmtt', $script:invariant)
+                    $starts = $date + $time.TimeOfDay
+                    if ($time.Hour -lt 6) { $starts = $starts.AddDays(1) }
+                    [pscustomobject]@{
+                        Film = $film.title; Experience = $group.format; Starts = $starts
+                        Url = [uri]::new($Base, "/showtime-$eventId").AbsoluteUri
+                    }
+                }
+            }
+        }
+    }
+}
+
+function Read-Vox($Html, [datetime]$Day, [uri]$Base, $Cinema) {
+    $dateKey = $Day.ToString('yyyyMMdd', $script:invariant)
+    if ($Html -notmatch "name=`"d`"\s+value=`"$dateKey`"") { throw 'VOX returned listings for a different date.' }
+    foreach ($movie in [regex]::Matches($Html, '(?s)<article\s+class="movie-compare"[^>]*>(.*?)</article>')) {
+        $film = [regex]::Match($movie.Value, '(?s)<h2>(.*?)</h2>')
+        if (!$film.Success) { continue }
+        foreach ($branch in [regex]::Matches($movie.Value, '(?s)<h3[^>]*>(?<name>.*?)</h3>(?<shows>.*?)(?=<h3\b|</article>)')) {
+            if ((Get-Text $branch.Groups['name'].Value) -ne $Cinema) { continue }
+            foreach ($group in [regex]::Matches($branch.Groups['shows'].Value, '(?s)<strong>(?<format>.*?)</strong>\s*<ol>(?<links>.*?)</ol>')) {
+                foreach ($link in [regex]::Matches($group.Groups['links'].Value, '<a\b(?<attributes>[^>]*\bhref="(?<url>[^"]+)"[^>]*)>\s*(?<time>\d{1,2}:\d{2}\s*[AP]M)\s*</a>', 'IgnoreCase')) {
+                    New-Showtime (Get-Text $film.Groups[1].Value) (Get-Text $group.Groups['format'].Value) $Day $link $Base '/booking/\d+-\d+'
+                }
+            }
+        }
+    }
+}
+
+function New-Showtime($Film, $Experience, $Day, $Link, $Base, $BookingPath) {
+    if ($Link.Groups['attributes'].Value -match '\b(?:disabled|sold[-_ ]?out|unavailable)\b') { return }
+    $url = [uri]::new($Base, $Link.Groups['url'].Value)
+    if ($url.Scheme -ne 'https' -or $url.Host -ne $Base.Host -or $url.AbsolutePath -notmatch "^$BookingPath$") { return }
+    $time = [datetime]::ParseExact(($Link.Groups['time'].Value -replace '\s',''), 'h:mmtt', $script:invariant)
+    $starts = $Day.Date + $time.TimeOfDay
+    [pscustomobject]@{ Film = $Film; Experience = $Experience; Starts = $starts; Url = $url.AbsoluteUri }
+}
+
+function Get-Films($Branch) {
+    $url = $script:branches[$Branch]
+    if (!$url) { throw 'Choose a cinema.' }
+    if ($Branch.StartsWith('VOX')) {
+        $html = Get-Html $url
+        if ($html -notmatch 'name="m"') { throw 'VOX movie choices could not be read.' }
+        [regex]::Matches($html, '(?s)name="m"\s+value="[^"]+"[^>]*>\s*<span>(.*?)</span>') |
+            ForEach-Object { (Get-Text $_.Groups[1].Value) -replace '^\(Arabic\)\s+', '' }
+    } else {
+        (Get-SceneProgram $Branch).films.title
+    }
+}
+
+function Get-Listings($Watch) {
+    $base = [uri]$script:branches[$Watch.Branch]
+    if (!$Watch.Branch.StartsWith('VOX')) {
+        Read-Scene (Get-SceneProgram $Watch.Branch) $base
+        return
+    }
+
+    $html = Get-Html $base.AbsoluteUri
+    $calendar = [regex]::Match($html, '(?s)<nav\s+class="date-filter"[^>]*>.*?</nav>')
+    $current = [regex]::Match($html, 'name="d"\s+value="(\d{8})"')
+    $dayKeys = @([regex]::Matches($calendar.Value, '\?d=(\d{8})') | ForEach-Object { $_.Groups[1].Value })
+    if ($current.Success) { $dayKeys += $current.Groups[1].Value }
+    if (!$dayKeys.Count) { throw "VOX's showtime calendar could not be read." }
+    $today = (Get-CairoNow).ToString('yyyyMMdd', $script:invariant)
+    $wanted = $Watch.Date -replace '-', ''
+    foreach ($key in ($dayKeys | Sort-Object -Unique)) {
+        if ($key -lt $today -or ($wanted -and $key -ne $wanted)) { continue }
+        $day = [datetime]::ParseExact($key, 'yyyyMMdd', $script:invariant)
+        $page = if ($key -eq $current.Groups[1].Value) { $html } else { Get-Html ($base.AbsoluteUri + '?d=' + $key) }
+        Read-Vox $page $day $base ($Watch.Branch -replace '^VOX - ', '')
+    }
+}
+
+function Find-Matches($Watch, $Listings, $Now = (Get-CairoNow)) {
+    $normalize = { param($Title) ((($Title -replace '^\(Arabic\)\s+', '') -replace '[^\p{L}\p{N}]+', ' ').Trim()) }
+    $film = & $normalize $Watch.Film
+    $experience = & $normalize $Watch.Experience
+    if ($Watch.Branch -eq 'Scene - District 5' -and $experience -eq 'IMAX') { $experience = 'IMAX with Laser' }
+    $Listings | Where-Object {
+        $_.Starts -gt $Now -and (& $normalize $_.Film) -eq $film -and
+        (!$experience -or $experience -eq 'Any' -or (& $normalize $_.Experience) -eq $experience) -and
+        (!$Watch.Date -or $_.Starts.ToString('yyyy-MM-dd') -eq $Watch.Date) -and
+        (!$Watch.Time -or $_.Starts.ToString('HH:mm') -eq $Watch.Time)
+    } | Sort-Object Starts, Url -Unique
+}
+
+function Invoke-Watch {
+    $lockName = if ($env:OS -eq 'Windows_NT') { 'Local\CinemaWatcher-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } else { 'CinemaWatcher' }
+    $lock = [Threading.Mutex]::new($false, $lockName)
+    try {
+        try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { return 'A check is already running.' }
+        if ($Cloud) {
+            if (!$env:CINEMA_WATCH_CONFIG) { throw 'Set the CINEMA_WATCH_CONFIG Actions secret to enable cloud checks.' }
+            try { $watch = ConvertFrom-Json $env:CINEMA_WATCH_CONFIG }
+            catch { throw 'CINEMA_WATCH_CONFIG must be valid JSON.' }
+        } else {
+            $config = if ($ConfigPath) { $ConfigPath } else { $script:settingsPath }
+            $watch = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        if (!$script:branches[$watch.Branch] -or !$watch.Film -or $watch.Topic -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { throw 'Watch settings require a supported Branch, Film, and valid ntfy Topic.' }
+        if ($watch.Date) { $null = [datetime]::ParseExact($watch.Date, 'yyyy-MM-dd', $script:invariant) }
+        if ($watch.Time) { $null = [datetime]::ParseExact($watch.Time, 'HH:mm', $script:invariant) }
+        $found = @(Find-Matches $watch @(Get-Listings $watch))
+        if (!$found.Count) { return 'No matching bookable showtimes found.' }
+        if ($Preview -and $Cloud) { return "$($found.Count) matching showtime(s). Preview did not send alerts." }
+        if ($Preview) {
+            return (($found | ForEach-Object { '{0:yyyy-MM-dd HH:mm} | {1} | {2}' -f $_.Starts, $_.Experience, $_.Url }) -join "`r`n")
+        }
+        $sent = @{}
+        if (Test-Path -LiteralPath $script:sentPath) {
+            $record = Get-Content -LiteralPath $script:sentPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($property in $record.PSObject.Properties) {
+                if ([datetime]$property.Value -ge (Get-CairoNow).AddDays(-1)) { $sent[$property.Name] = $property.Value }
+            }
+        }
+        $count = 0
+        foreach ($show in $found) {
+            $key = "$($watch.Topic)|$($show.Url)"
+            if ($sent.ContainsKey($key)) { continue }
+            if ($Cloud) {
+                $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key)))
+                if ($sent.ContainsKey($key)) { continue }
+            }
+            $message = "{0} | {1} | {2} | {3:yyyy-MM-dd HH:mm} Cairo. Tap to book." -f $show.Film, $watch.Branch, $show.Experience, $show.Starts
+            try {
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 12 -MaximumRedirection 0 -Method Post -Uri ('https://ntfy.sh/' + $watch.Topic) `
+                    -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($message)) `
+                    -Headers @{Title='TICKETS ARE LIVE!'; Priority='high'; Tags='clapper,ticket'; Click=$show.Url} | Out-Null
+            } catch {
+                if ($Cloud) { throw 'ntfy did not accept the notification. The showtime can retry on the next check.' }
+                throw
+            }
+            $sent[$key] = $show.Starts.ToString('s')
+            Save-Text $script:sentPath (ConvertTo-Json -InputObject $sent -Compress)
+            $count++
+        }
+        "$($found.Count) matching showtime(s). Sent $count new ntfy alert(s)."
+    } finally {
+        if ($locked) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
+if ($Check -or $Catalog) {
+    $destination = if ($ResultPath) { $ResultPath } else { $script:statusPath }
+    try {
+        if ($Catalog) {
+            $films = @(Get-Films $Catalog | Where-Object { $_ } | Sort-Object -Unique)
+            if (!$films.Count) { throw 'No films were found. You can type a film title.' }
+            Save-Text $destination (ConvertTo-Json -InputObject $films -Compress)
+        } else {
+            $result = Invoke-Watch
+            Save-Text $destination ("{0:yyyy-MM-dd HH:mm:ss} Cairo  {1}" -f (Get-CairoNow), $result)
+            Write-Output $result
+        }
+        exit 0
+    } catch {
+        $message = "{0:yyyy-MM-dd HH:mm:ss} Cairo  Error: {1}" -f (Get-CairoNow), $_.Exception.Message
+        Save-Text $destination $message
+        [Console]::Error.WriteLine($message)
+        exit 1
+    }
+}

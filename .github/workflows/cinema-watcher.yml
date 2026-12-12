@@ -1,0 +1,63 @@
+name: Cinema Watcher
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Check for matches without sending alerts
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cinema-watcher
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CINEMA_WATCHER_DATA: ${{ github.workspace }}/watch-state
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v5
+        with:
+          path: watch-state/watch-sent.json
+          key: cinema-alerts-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: cinema-alerts-v1-
+      - name: Record starting alert state
+        run: |
+          if test -f watch-state/watch-sent.json; then
+            sha256sum watch-state/watch-sent.json > "$RUNNER_TEMP/cinema-state-before"
+          fi
+      - name: Check for bookable showtimes
+        shell: pwsh
+        env:
+          CINEMA_WATCH_CONFIG: ${{ secrets.CINEMA_WATCH_CONFIG }}
+          CINEMA_WATCH_PREVIEW: ${{ inputs.preview }}
+        run: |
+          if (!$env:CINEMA_WATCH_CONFIG) {
+            Write-Output 'Waiting for the CINEMA_WATCH_CONFIG Actions secret.'
+            exit 0
+          }
+          ./Watcher.ps1 -Check -Cloud -Preview:($env:CINEMA_WATCH_PREVIEW -eq 'true')
+      - name: Detect newly sent alerts
+        id: state
+        if: always()
+        run: |
+          if test -f watch-state/watch-sent.json &&
+             ! sha256sum --check --status "$RUNNER_TEMP/cinema-state-before" 2>/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache/save@v5
+        if: always() && steps.state.outputs.changed == 'true'
+        with:
+          path: watch-state/watch-sent.json
+          key: cinema-alerts-v1-${{ github.run_id }}-${{ github.run_attempt }}
