@@ -75,8 +75,12 @@ function Get-SceneProgram($Branch) {
     $program
 }
 
-function Read-Scene($Program, [uri]$Base) {
-    if (!$Program.online_orders) { throw 'Scene has paused online bookings for this location.' }
+function Read-Scene($Program, [uri]$Base, [ref]$BookingStatus) {
+    if ($Program.online_orders -isnot [bool]) { throw 'Scene returned an invalid online booking status.' }
+    if (!$Program.online_orders) {
+        if ($BookingStatus) { $BookingStatus.Value = 'Scene has paused online bookings for this location. No alert sent.' }
+        return
+    }
     foreach ($film in $Program.films) {
         foreach ($day in $film.days.PSObject.Properties) {
             $date = [datetime]::ParseExact($day.Name, 'yyyy-MM-dd', $script:invariant)
@@ -137,10 +141,10 @@ function Get-Films($Branch) {
     }
 }
 
-function Get-Listings($Watch) {
+function Get-Listings($Watch, [ref]$BookingStatus) {
     $base = [uri]$script:branches[$Watch.Branch]
     if (!$Watch.Branch.StartsWith('VOX')) {
-        Read-Scene (Get-SceneProgram $Watch.Branch) $base
+        Read-Scene (Get-SceneProgram $Watch.Branch) $base $BookingStatus
         return
     }
 
@@ -251,7 +255,12 @@ function Invoke-Watch {
                 return 'This cloud check interval has already been processed.'
             }
         }
-        $found = @(Find-Matches $watch @(Get-Listings $watch))
+        $bookingStatus = $null
+        $found = @(Find-Matches $watch @(Get-Listings $watch ([ref]$bookingStatus)))
+        if ($bookingStatus) {
+            if ($slotKey -and !$Preview) { Save-Text $script:schedulePath $slotKey }
+            return $bookingStatus
+        }
         if ($reportNow) { return Send-ManualReport $watch $found }
         if (!$found.Count) {
             if ($slotKey -and !$Preview) { Save-Text $script:schedulePath $slotKey }
