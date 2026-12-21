@@ -33,6 +33,12 @@ function Get-CairoNow {
     [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::Now, $zone).DateTime
 }
 
+function Format-CheckInterval([int]$MinutePart, [int]$SecondPart) {
+    if (!$MinutePart) { return "$SecondPart sec" }
+    if (!$SecondPart) { return "$MinutePart min" }
+    "$MinutePart min $SecondPart sec"
+}
+
 function Get-CloudScheduleSlot($Watch, [datetime]$CairoNow, [DateTimeOffset]$UtcNow) {
     if ($Watch.CloudDailyTime) {
         $target = [datetime]::ParseExact($Watch.CloudDailyTime, 'HH:mm', $script:invariant).TimeOfDay
@@ -222,7 +228,7 @@ function Send-ManualReport($Watch, $Showtimes) {
     "$($Showtimes.Count) matching showtime(s). Alert sent to ntfy."
 }
 
-function Invoke-Watch {
+function Invoke-Watch($ScheduledWatch) {
     $reportNow = $ManualReport -and !$Preview -and !$Scheduled
     $lock = $null
     $locked = $false
@@ -233,7 +239,9 @@ function Invoke-Watch {
             try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
             if (!$locked) { return 'A check is already running.' }
         }
-        if ($Cloud) {
+        if ($ScheduledWatch) {
+            $watch = $ScheduledWatch
+        } elseif ($Cloud) {
             $watch = Read-CloudWatchConfig $env:CINEMA_WATCH_CONFIG
         } else {
             $config = if ($ConfigPath) { $ConfigPath } else { $script:settingsPath }
@@ -243,7 +251,7 @@ function Invoke-Watch {
         if ($watch.Date) { $null = [datetime]::ParseExact($watch.Date, 'yyyy-MM-dd', $script:invariant) }
         if ($watch.Time) { $null = [datetime]::ParseExact($watch.Time, 'HH:mm', $script:invariant) }
         $slotKey = $null
-        if ($Cloud -and $Scheduled) {
+        if ($Cloud -and $Scheduled -and !$ScheduledWatch) {
             $utcNow = [DateTimeOffset]::UtcNow
             $cairoNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId($utcNow, 'Africa/Cairo').DateTime
             $slot = Get-CloudScheduleSlot $watch $cairoNow $utcNow
@@ -304,6 +312,59 @@ function Invoke-Watch {
     }
 }
 
+function Invoke-ScheduledChecks {
+    # Cloudflare and Task Scheduler wake the worker once a minute. Carry the next
+    # due time across runs so mixed intervals such as 1 min 30 sec stay aligned.
+    if ($Cloud) {
+        $content = $env:CINEMA_WATCH_CONFIG
+        $watch = Read-CloudWatchConfig $content
+        $minutePart = [int]$watch.CloudIntervalMinutes
+    } else {
+        $content = Get-Content -LiteralPath $script:settingsPath -Raw -Encoding UTF8
+        $watch = ConvertFrom-Json -InputObject $content
+        $minutePart = [int]$watch.Minutes
+    }
+    if (!$watch.Seconds -or $watch.CloudDailyTime) { return Invoke-Watch }
+    $secondsPart = [int]$watch.Seconds
+    if ($minutePart -lt 0 -or $minutePart -ge 1440 -or $secondsPart -lt 1 -or $secondsPart -gt 59) {
+        throw 'Invalid check interval. Use 0 to 1439 minutes and 1 to 59 seconds.'
+    }
+    $intervalMs = 1000 * (60 * $minutePart + $secondsPart)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $id = [Convert]::ToBase64String($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($content))) }
+    finally { $hasher.Dispose() }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $end = $now + 60000
+    $due = $now
+    if (Test-Path -LiteralPath $script:schedulePath) {
+        $previous = (Get-Content -LiteralPath $script:schedulePath -Raw -Encoding UTF8) -split ':'
+        if ($previous[0] -ceq $id -and $previous[1] -match '^\d+$') { $due = [long]$previous[1] }
+    }
+    if (!$Cloud) {
+        $scheduler = New-Object -ComObject Schedule.Service
+        $scheduler.Connect()
+    }
+    $count = 0
+    while ($due -lt $end) {
+        $wait = $due - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
+        if (!$Cloud) {
+            # A stopped or replaced task must not keep polling from an older process.
+            if ((Get-Content -LiteralPath $script:settingsPath -Raw -Encoding UTF8) -cne $content) { break }
+            if (!$scheduler.GetFolder('\').GetTask('Cinema Watcher').Enabled) { break }
+        }
+        $started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($started -ge $end) { break }
+        $latest = Invoke-Watch $watch
+        $count++
+        $due = $started + $intervalMs
+        Save-Text $script:schedulePath "${id}:$due"
+        if ($Cloud) { Write-Host $latest }
+    }
+    if (!$count) { return 'Waiting for the next scheduled check.' }
+    "$count check(s) completed. $latest"
+}
+
 if ($Check -or $Catalog -or $TestNotification) {
     $destination = if ($ResultPath) { $ResultPath } else { $script:statusPath }
     try {
@@ -315,6 +376,8 @@ if ($Check -or $Catalog -or $TestNotification) {
             $result = if ($TestNotification) {
                 $testSettings = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 Send-TestNotification $testSettings.Topic
+            } elseif (!$Preview -and !$ManualReport -and (($Cloud -and $Scheduled) -or (!$Cloud -and !$ConfigPath))) {
+                Invoke-ScheduledChecks
             } else { Invoke-Watch }
             Save-Text $destination ("{0:yyyy-MM-dd HH:mm:ss} Cairo  {1}" -f (Get-CairoNow), $result)
             Write-Output $result
